@@ -9,6 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .transcriber import TranscriptionSegment
+from .video_io import opening_video_info
 
 
 # AviUtl exo の align 値
@@ -80,6 +81,9 @@ class ExoSettings:
     # 1行の最大文字数 (0で無効)
     max_chars_per_line: int = 20
     audio_start_seconds: float = 1.5
+    opening_movie: str = ""
+    opening_fade_seconds: float = 1.0
+    opening_fade_color: str = "black"
     bgm_start_file: str = ""
     bgm_end_file: str = ""
     bgm_files: list[str] = field(default_factory=list)
@@ -93,6 +97,7 @@ class ExoSettings:
         for name, minimum, maximum in (
             ("fps", 0.01, 1000),
             ("audio_start_seconds", 0, None),
+            ("opening_fade_seconds", 0, None),
             ("bgm_volume", 0, 100),
             ("outro_seconds", 0, None),
             ("closing_seconds", 0.01, None),
@@ -102,6 +107,12 @@ class ExoSettings:
                 maximum is not None and value > maximum
             ):
                 raise ValueError(f"{name} の値が範囲外です")
+        if not isinstance(self.opening_movie, str) or (
+            self.opening_movie and Path(self.opening_movie).suffix.lower() != ".mp4"
+        ):
+            raise ValueError("オープニングムービーにはMP4を指定してください")
+        if self.opening_fade_color not in ("black", "white"):
+            raise ValueError("フェード元は黒または白を選択してください")
         if not isinstance(self.bgm_files, list) or any(
             not isinstance(path, str) or not path.strip() for path in self.bgm_files
         ):
@@ -156,6 +167,9 @@ class ExoSettings:
             background_image=d.get("background_image", ""),
             max_chars_per_line=int(d.get("max_chars_per_line", 20)),
             audio_start_seconds=float(d.get("audio_start_seconds", 1.5)),
+            opening_movie=d.get("opening_movie", ""),
+            opening_fade_seconds=float(d.get("opening_fade_seconds", 1)),
+            opening_fade_color=d.get("opening_fade_color", "black"),
             bgm_start_file=d.get("bgm_start_file", ""),
             bgm_end_file=d.get("bgm_end_file", ""),
             bgm_files=d.get("bgm_files", []),
@@ -380,12 +394,37 @@ def _frame_count(seconds: float, fps: float) -> int:
     return max(1, math.ceil(seconds * fps - 1e-9))
 
 
+def _emit_opening(lines, idx, settings, layer, frames, scale, scene_frames):
+    # 映像のみ。音声トラックは取り込まず、開始曲を別レイヤーに置く。
+    lines.extend([
+        f"[{idx}]", "start=1", f"end={frames}", f"layer={layer}", "overlay=1", "camera=0",
+        f"[{idx}.0]", "_name=動画ファイル", "再生位置=1", "再生速度=100.0",
+        "ループ再生=0", "アルファチャンネルを読み込む=0", f"file={Path(settings.opening_movie).resolve()}",
+        f"[{idx}.1]", "_name=標準描画", "X=0.0", "Y=0.0", "Z=0.0",
+        f"拡大率={scale:.2f}", "透明度=0.0", "回転=0.00", "blend=0",
+    ])
+    idx += 1
+    fade = min(math.floor(settings.opening_fade_seconds * settings.fps + 0.5), scene_frames - frames)
+    if fade:
+        color = "ffffff" if settings.opening_fade_color == "white" else "000000"
+        # 背景図形を字幕より前面に重ね、指定色から透明まで直線移動する。
+        lines.extend([
+            f"[{idx}]", f"start={frames + 1}", f"end={frames + fade}", f"layer={layer}",
+            "overlay=1", "camera=0", f"[{idx}.0]", "_name=図形", "サイズ=100",
+            "縦横比=0.0", "ライン幅=4000", "type=0", f"color={color}", "name=",
+            f"[{idx}.1]", "_name=標準描画", "X=0.0", "Y=0.0", "Z=0.0",
+            "拡大率=100.00", f"透明度=0.0,{100 * (fade - 1) / fade:.1f},1", "回転=0.00", "blend=0",
+        ])
+        idx += 1
+    return idx
+
+
 def _emit_audio_object(lines, idx, file, start, end, layer, volume,
-                       fade_out=0.0, loop=False):
+                       fade_out=0.0, loop=False, position=0.0):
     lines.extend([
         f"[{idx}]", f"start={start}", f"end={end}", f"layer={layer}",
         "overlay=1", "audio=1",
-        f"[{idx}.0]", "_name=音声ファイル", "再生位置=0.00",
+        f"[{idx}.0]", "_name=音声ファイル", f"再生位置={position:.2f}",
         "再生速度=100.0", f"ループ再生={int(loop)}", "動画ファイルと連携=0",
         f"file={file}",
     ])
@@ -421,13 +460,13 @@ def _bgm_playlist(settings):
             yield path
 
 
-def _emit_bgm(lines, idx, settings, main_frames, scene_frames, layer):
+def _emit_bgm(lines, idx, settings, main_frames, scene_frames, layer, opening_frames):
     from .audio import get_audio_duration
 
-    # 終了曲は本編終了の30秒前から。短い本編では先頭から再生する。
-    ending_start = max(0, main_frames - round(30 * settings.fps))
+    # 終了曲とその直前のフェードはオープニングに重ねない。
+    ending_start = max(opening_frames, main_frames - round(30 * settings.fps))
     cutoff = ending_start if settings.bgm_end_file else scene_frames
-    fade_frames = min(cutoff, round(
+    fade_frames = min(cutoff - opening_frames, round(
         (1.5 if settings.bgm_end_file else
          (settings.outro_seconds if scene_frames > main_frames else 0)) * settings.fps
     ))
@@ -435,16 +474,32 @@ def _emit_bgm(lines, idx, settings, main_frames, scene_frames, layer):
     for path in _bgm_playlist(settings):
         if cursor >= cutoff:
             break
-        track_frames = _frame_count(get_audio_duration(path), settings.fps)
-        end = min(cutoff, cursor + track_frames)
+        track_duration = get_audio_duration(path)
+        track_frames = _frame_count(track_duration, settings.fps)
+        # 短い開始曲はムービー中に他の曲へ切り替えず、必要な回数だけ繰り返す。
+        repeats = max(1, math.ceil((opening_frames - cursor) / (track_duration * settings.fps) - 1e-9))
+        end = min(cutoff, cursor + _frame_count(repeats * track_duration, settings.fps))
         # フェード中は現在の曲を保ち、曲境界で音量が戻らないようにする。
         if end >= cutoff - fade_frames:
             end = cutoff
         fade = fade_frames / settings.fps if end == cutoff else 0
-        idx = _emit_audio_object(
-            lines, idx, path, cursor + 1, end, layer, settings.bgm_volume,
-            fade_out=fade, loop=end - cursor > track_frames,
-        )
+        position = 0.0
+        if cursor < opening_frames:
+            idx = _emit_audio_object(
+                lines, idx, path, cursor + 1, opening_frames, layer, 100,
+                loop=opening_frames - cursor > track_frames,
+            )
+            # ループの端数はフレームに丸めず、実際の曲の秒数で求める。
+            position = (opening_frames - cursor) / settings.fps % track_duration
+            if track_duration - position < 1e-9:
+                position = 0.0
+            cursor = opening_frames
+        if cursor < end:
+            idx = _emit_audio_object(
+                lines, idx, path, cursor + 1, end, layer, settings.bgm_volume,
+                fade_out=fade, loop=end - cursor > _frame_count(track_duration - position, settings.fps),
+                position=position,
+            )
         cursor = end
     if settings.bgm_end_file:
         duration = get_audio_duration(settings.bgm_end_file)
@@ -518,7 +573,12 @@ def export_exo(
     if audio_file:
         from .audio import get_audio_duration
         source_frames = _frame_count(get_audio_duration(audio_file), settings.fps)
-    intro_frames = round(settings.audio_start_seconds * settings.fps)
+    opening_frames = 0
+    if settings.opening_movie:
+        duration, width, height = opening_video_info(settings.opening_movie)
+        opening_frames = _frame_count(duration, settings.fps)
+        opening_scale = 100 * min(settings.width / width, settings.height / height)
+    intro_frames = opening_frames + round(settings.audio_start_seconds * settings.fps)
     body_frames = max(_frame_count(max_end, settings.fps), source_frames)
     main_frames = intro_frames + body_frames
     has_closing = bool(settings.closing_image or settings.closing_jingle)
@@ -544,7 +604,7 @@ def export_exo(
     # 背景画像オブジェクト
     if settings.background_image and bg_layer is not None:
         lines.append(f"[{obj_idx}]")
-        lines.append("start=1")
+        lines.append(f"start={opening_frames + 1}")
         lines.append(f"end={scene_frames}")
         lines.append(f"layer={bg_layer}")
         lines.append("overlay=1")
@@ -571,8 +631,8 @@ def export_exo(
         body_intervals = _build_speaker_intervals(segments, spk, settings.fps, body_frames)
         intervals = [(a + intro_frames, b + intro_frames, talking)
                      for a, b, talking in body_intervals]
-        if intro_frames:
-            intervals.insert(0, (1, intro_frames, True))
+        if intro_frames > opening_frames:
+            intervals.insert(0, (opening_frames + 1, intro_frames, True))
         if outro_frames:
             intervals.append((main_frames + 1, scene_frames, True))
         obj_idx = _emit_image_objects(lines, intervals, img_settings, layer, obj_idx)
@@ -633,6 +693,9 @@ def export_exo(
         lines.append("blend=0")
         obj_idx += 1
 
+    if opening_frames:
+        obj_idx = _emit_opening(lines, obj_idx, settings, next_layer, opening_frames, opening_scale, scene_frames)
+        next_layer += 1
     # クロージング画像は最前面。背景・立ち絵はここより前に終了させる。
     if settings.closing_image:
         obj_idx = _emit_image_objects(
@@ -646,7 +709,7 @@ def export_exo(
             intro_frames + source_frames, next_layer, 100,
         )
         next_layer += 1
-    obj_idx = _emit_bgm(lines, obj_idx, settings, main_frames, scene_frames, next_layer)
+    obj_idx = _emit_bgm(lines, obj_idx, settings, main_frames, scene_frames, next_layer, opening_frames)
     next_layer += 1
     if settings.closing_jingle:
         from .audio import get_audio_duration

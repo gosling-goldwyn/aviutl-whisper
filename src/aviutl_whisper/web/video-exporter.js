@@ -1,10 +1,11 @@
 import {
     Output, Mp4OutputFormat, StreamTarget, CanvasSource, AudioSampleSource,
-    AudioSample, AudioSampleSink, Input, UrlSource, ALL_FORMATS, Quality,
+    AudioSample, AudioSampleSink, Quality,
     canEncodeVideo, canEncodeAudio,
 } from 'mediabunny';
 import { CanvasRenderer, normalizeSettings } from './canvas-renderer.js';
 import { buildMediaTimeline, clipGain } from './media-timeline.js';
+import { openInput } from './media-input.js';
 
 const RATE = 48000;
 const CHANNELS = 2;
@@ -34,13 +35,6 @@ export async function checkCapabilities(settings, withAudio) {
     return { quality, audioQuality, fileSystemAccess: typeof globalThis.showSaveFilePicker === 'function' };
 }
 
-function openInput(url) {
-    return new Input({ source: new UrlSource(url, {
-        maxCacheSize: 1024 * 1024, parallelism: 1,
-        getRetryDelay: () => null, // A missing local file must fail instead of retrying forever.
-    }), formats: ALL_FORMATS });
-}
-
 export async function inspectAudio(clips, signal) {
     const result = [];
     for (const clip of clips) {
@@ -64,7 +58,7 @@ export async function inspectAudio(clips, signal) {
     return result.sort((a, b) => a.start - b.start);
 }
 
-export async function prepareMediaTimeline(segments, settings, clips = [], media = {}, signal) {
+export async function prepareMediaTimeline(segments, settings, clips = [], media = {}, signal, opening) {
     const speech = await inspectAudio(clips, signal);
     const music = {};
     for (const [path, url] of Object.entries(media)) {
@@ -75,6 +69,7 @@ export async function prepareMediaTimeline(segments, settings, clips = [], media
             throw new Error(`${path}: ${error.message || error}`);
         }
     }
+    if (opening) music[settings.opening_movie] = opening;
     return buildMediaTimeline(segments, settings, speech, music);
 }
 
@@ -194,7 +189,7 @@ export function bridgeWritable(bridge, token, signal, stats) {
     }, { highWaterMark: 1 });
 }
 
-export async function exportVideo({ bridge, token, segments, settings, assets, clips = [], media = {}, plan,
+export async function exportVideo({ bridge, token, segments, settings, assets, clips = [], media = {}, opening, plan,
     signal, onProgress = () => {} }) {
     let output, mixer, renderer, committed = false, cancellation;
     const stats = { bytes: 0, maxChunk: 0, frames: 0 };
@@ -202,17 +197,19 @@ export async function exportVideo({ bridge, token, segments, settings, assets, c
         cancellation = output?.cancel().catch(() => {});
         // Disposing Inputs also interrupts pending HTTP reads and decoder operations.
         void mixer?.dispose();
+        renderer?.dispose();
     };
     signal?.addEventListener('abort', abort, { once: true });
     try {
         check(signal);
         onProgress(0, 'WebCodecsを確認中…');
-        const prepared = plan || await prepareMediaTimeline(segments, settings, clips, media, signal);
+        const prepared = plan || await prepareMediaTimeline(segments, settings, clips, media, signal, opening);
         const { clips: audio, timing } = prepared;
         const config = await checkCapabilities(settings, audio.length > 0);
         check(signal);
         onProgress(0, '画像・フォントを読み込み中…');
-        renderer = new CanvasRenderer({ canvas: document.createElement('canvas'), segments, settings, assets, timing });
+        renderer = new CanvasRenderer({ canvas: document.createElement('canvas'), segments, settings, assets,
+            timing, opening: prepared.opening });
         await renderer.initialize();
         check(signal);
         const s = renderer.settings;
@@ -235,7 +232,7 @@ export async function exportVideo({ bridge, token, segments, settings, assets, c
         let audioOffset = 0, lastUpdate = -Infinity;
         for (let i = 0; i < timing.frames; i++) {
             check(signal);
-            renderer.renderFrame(i / s.fps);
+            await renderer.renderFrame(i / s.fps);
             await video.add(i / s.fps, 1 / s.fps);
             if (sound) {
                 const end = Math.round((i + 1) / s.fps * RATE);

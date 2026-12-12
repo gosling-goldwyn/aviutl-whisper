@@ -322,6 +322,57 @@ def test_encoder_runtime_failure_reports_error_and_cleans_output(video_page):
         page.evaluate('() => { window.VideoEncoder = window.__savedVideoEncoder; }')
 
 
+def test_opening_movie_preview_and_mp4(video_page):
+    context, page = video_page, video_page['page']
+    movie = context['directory'] / 'intro.mp4'
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=24:d=0.5',
+        '-f', 'lavfi', '-i', 'color=blue:s=320x180:r=24:d=0.5',
+        '-f', 'lavfi', '-i', 'sine=frequency=880:duration=1',
+        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]', '-map', '2:a',
+        '-c:v', 'libx264', '-colorspace', 'smpte170m', '-c:a', 'aac', str(movie),
+    ], check=True)
+    config = {**context['settings'], 'width': 640, 'height': 360, 'speaker_images': [],
+              'opening_movie': str(movie), 'opening_fade_seconds': .6, 'opening_fade_color': 'white',
+              'bgm_start_file': str(context['directory'] / 'source.wav'), 'bgm_volume': 25,
+              'audio_start_seconds': .5}
+    page.evaluate('async config => { applyExoSettingsToUI(config); await initExoPreview(); }', config)
+    assert page.locator('#preview-error').inner_text() == ''
+    assert page.evaluate('previewTime') == 0
+    assert page.evaluate('previewPlan.timing.intro') == 1.5
+    page.evaluate('toggleVideoPreview()')
+    page.wait_for_function("previewTime > 1.1 || !previewPlayer", timeout=10000)
+    page.evaluate('stopVideoPreview()')
+    assert page.locator('#preview-error').inner_text() == ''
+    assert page.evaluate('previewTime') > 1.1
+    for point, rgb in [(.8, [0, 0, 255]), (.2, [255, 0, 0]), (1, [255] * 3),
+                       (1.3, [135, 143, 160]), (1.6, [15, 30, 65])]:
+        pixel = page.evaluate('''async t => {
+            await renderPreviewImage(t);
+            return [...document.querySelector('#preview-image').getContext('2d').getImageData(20,20,1,1).data];
+        }''', point)
+        assert pixel[:3] == pytest.approx(rgb, abs=30 if point < 1 else 5)
+    output = export_ui(context, 'with-opening.mp4', 'silence')
+    assert abs(float(probe(output)['format']['duration']) - 4) < .06
+    for point, rgb in [(.2, [255, 0, 0]), (.8, [0, 0, 255]), (1.3, [135, 143, 160]), (1.7, [15, 30, 65])]:
+        assert frame(output, point).getpixel((20, 20)) == pytest.approx(rgb, abs=30 if point < 1 else 10)
+    pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output), '-vn', '-f', 'f32le',
+                                   '-af', 'pan=mono|c0=c0', '-ar', '48000', '-'])
+    samples = np.frombuffer(pcm, dtype='<f4')
+    rms = lambda a, b: float(np.sqrt(np.mean(samples[round(a * 48000):round(b * 48000)] ** 2)))
+    assert rms(.1, .3) < .005  # MP4内の音声はミックスしない
+    assert rms(.6, .9) == pytest.approx(.26, abs=.015)
+    assert rms(1.3, 1.8) < .005  # 開始曲は先頭に戻さない
+    assert rms(2.2, 2.6) == pytest.approx(.065, abs=.006)
+    for fade, expected in [(.6, [0, 0, 0]), (0, [15, 30, 65])]:
+        pixel = page.evaluate('''async fade => {
+            applyExoMediaToUI({...collectExoSettings(), opening_fade_color:'black', opening_fade_seconds:fade});
+            await renderPreviewImage(1);
+            return [...document.querySelector('#preview-image').getContext('2d').getImageData(20,20,1,1).data];
+        }''', fade)
+        assert pixel[:3] == pytest.approx(expected, abs=2)
+
+
 def test_bgm_closing_preview_export_and_project_roundtrip(video_page):
     context, page = video_page, video_page['page']
     directory = context['directory']
@@ -404,6 +455,7 @@ def test_bgm_closing_preview_export_and_project_roundtrip(video_page):
         assert restored[key] == config[key]
     page.evaluate("applySettingsToUi({exo:{closing_image:'ignored.png',bgm_volume:99}})")
     assert page.evaluate('collectProjectMediaSettings()') == {key: restored[key] for key in [
+        'opening_movie', 'opening_fade_seconds', 'opening_fade_color',
         'bgm_start_file', 'bgm_end_file', 'bgm_files', 'bgm_volume', 'outro_seconds',
         'closing_jingle', 'closing_image', 'closing_seconds']}
     preferences = page.evaluate('''async () => {

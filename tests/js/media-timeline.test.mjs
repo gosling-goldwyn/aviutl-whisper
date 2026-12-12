@@ -5,6 +5,33 @@ import { buildMediaTimeline, clipGain } from '../../src/aviutl_whisper/web/media
 const music = Object.fromEntries(['opening', 'one', 'two', 'ending', 'jingle'].map(path =>
     [path, { url: path, origin: 0, duration: path === 'jingle' ? 20 : 4 }]));
 
+test('opening repeats the initial track and changes gain without restarting it', () => {
+    const { timing, clips } = buildMediaTimeline([{ start: 0, end: 6 }], {
+        opening_movie: 'movie.mp4', opening_fade_seconds: .5, audio_start_seconds: 1,
+        bgm_start_file: 'opening', bgm_files: ['one'], bgm_volume: 37,
+    }, [{ url: 'speech', start: 0, duration: 2 }], { ...music, 'movie.mp4': { duration: 4.99 } });
+    assert.equal(timing.openingEnd, 5);
+    assert.equal(timing.openingFade, .5);
+    assert.equal(timing.duration, 12);
+    assert.deepEqual(clips.map(c => [c.url, c.start, c.end]), [
+        ['opening', 0, 4], ['opening', 4, 8], ['speech', 6, 8], ['one', 8, 12],
+    ]);
+    assert.equal(clipGain(clips[1], 4.999), 1);
+    assert.equal(clipGain(clips[1], 5), .37);
+    assert.equal(clipGain(clips[2], 6), 1);
+});
+
+test('short main and zero fade keep the opening at full volume until the ending song', () => {
+    const { timing, clips } = buildMediaTimeline([{ start: 0, end: 1 }], {
+        opening_movie: 'movie.mp4', opening_fade_seconds: 0, audio_start_seconds: 0,
+        bgm_start_file: 'opening', bgm_end_file: 'ending', bgm_volume: 0,
+    }, [], { ...music, 'movie.mp4': { duration: 2 } });
+    assert.equal(timing.openingFade, 0);
+    assert.deepEqual(clips.map(c => [c.url, c.start, c.end]), [['opening', 0, 2], ['ending', 2, 3]]);
+    assert.equal(clipGain(clips[0], 1.99), 1);
+    assert.equal(clipGain(clips[1], 2), 0);
+});
+
 test('scene timing offsets speech, bases ending song on main content, then closes', () => {
     const plan = buildMediaTimeline([{ start: 0, end: 40 }], {
         audio_start_seconds: 1.5, bgm_start_file: 'opening', bgm_files: ['one', 'two'],

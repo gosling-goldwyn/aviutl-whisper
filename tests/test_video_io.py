@@ -115,6 +115,17 @@ def test_dialog_is_only_authority_for_output_path(tmp_path):
     api._video_io.close()
 
 
+def test_opening_movie_rejects_invalid_mp4(tmp_path):
+    movie = tmp_path / 'invalid.mp4'
+    movie.write_bytes(b'invalid media')
+    api = Api()
+    try:
+        result = api.get_video_audio('silence', {}, {'opening_movie': str(movie)})
+        assert not result['success'] and 'オープニング' in result['error']
+    finally:
+        api._video_io.close()
+
+
 def test_audio_sources_and_tts_missing_data_are_explicit(tmp_path, monkeypatch):
     api = Api()
     try:

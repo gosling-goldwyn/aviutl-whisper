@@ -10,6 +10,7 @@ pytestmark = pytest.mark.e2e
 def restore_media_state(page: Page):
     page.evaluate("""() => {
         window.originalMusicPicker = pywebview.api.select_music_files;
+        window.originalMoviePicker = pywebview.api.select_opening_movie;
         window.originalImagePicker = pywebview.api.select_image_file;
         window.originalSettingsExporter = pywebview.api.export_settings;
         applyExoMediaToUI();
@@ -18,6 +19,7 @@ def restore_media_state(page: Page):
     yield
     page.evaluate("""async () => {
         pywebview.api.select_music_files = window.originalMusicPicker;
+        pywebview.api.select_opening_movie = window.originalMoviePicker;
         pywebview.api.select_image_file = window.originalImagePicker;
         pywebview.api.export_settings = window.originalSettingsExporter;
         clearTimeout(saveTimer);
@@ -64,6 +66,23 @@ def test_media_selection_and_settings_import_preserve_project_media(page: Page):
     assert saved["closing_image"] == "C:/images/closing.png"
     expect(page.locator('[data-media-name="closing_image"]')).to_have_text("closing.png")
     expect(page.locator("#bgm-file-list .bg-image-row")).to_have_count(2)
+
+
+def test_opening_movie_selection_fade_clear_and_undo(page: Page):
+    page.evaluate("() => { pywebview.api.select_opening_movie = async () => 'C:/movies/intro.mp4'; }")
+    expect(page.locator("#opening-options")).to_be_hidden()
+    page.locator('[data-media-select="opening_movie"]').click()
+    label = page.locator('[data-media-name="opening_movie"]')
+    expect(label).to_have_text("intro.mp4")
+    page.locator("#exo-opening-fade-seconds").fill("0.8")
+    page.locator("#exo-opening-fade-color").select_option("white")
+    page.locator('[data-media-clear="opening_movie"]').click()
+    expect(label).to_have_text("未選択")
+    expect(page.locator("#opening-options")).to_be_hidden()
+    page.evaluate("undo()")
+    expect(label).to_have_text("intro.mp4")
+    expect(page.locator("#exo-opening-fade-seconds")).to_have_value("0.8")
+    expect(page.locator("#exo-opening-fade-color")).to_have_value("white")
 
 
 def test_remove_and_undo_restore_tracks_and_optional_ending(page: Page):

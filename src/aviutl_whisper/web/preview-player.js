@@ -49,10 +49,12 @@ export class PreviewPlayer {
         } finally { sample.close(); }
     }
 
-    tick() {
+    async tick() {
         if (this.controller.signal.aborted) return;
         const time = Math.max(this.startTime, Math.min(this.plan.timing.duration, this.context.currentTime - this.epoch));
-        this.onFrame(time);
+        try { await this.onFrame(time); }
+        catch (error) { if (!this.controller.signal.aborted) this.onError(error); return; }
+        if (this.controller.signal.aborted) return;
         if (time >= this.plan.timing.duration) { this.onEnded(); return; }
         this.frame = requestAnimationFrame(() => this.tick());
     }

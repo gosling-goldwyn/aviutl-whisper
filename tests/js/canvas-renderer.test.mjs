@@ -34,7 +34,8 @@ test('wrapping preserves explicit and empty lines and Unicode code points', () =
 });
 
 test('invalid resolution, non-finite coordinates and animation settings fail explicitly', () => {
-    for (const settings of [{ width: -1 }, { fps: 0 }, { pos_x: Infinity }, { display_speed: -1 }, { align: 9 }]) {
+    for (const settings of [{ width: -1 }, { fps: 0 }, { pos_x: Infinity }, { display_speed: -1 }, { align: 9 },
+        { opening_fade_seconds: -1 }, { opening_fade_color: 'red' }]) {
         assert.throws(() => normalizeSettings(settings));
     }
 });

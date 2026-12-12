@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 # These values describe the current production, rather than application defaults.
 # They remain in .awproj/exo_settings (including Undo), never in settings JSON.
 PROJECT_MEDIA_FIELDS = frozenset({
+    "opening_movie", "opening_fade_seconds", "opening_fade_color",
     "bgm_start_file", "bgm_end_file", "bgm_files", "bgm_volume", "outro_seconds",
     "closing_jingle", "closing_image", "closing_seconds",
 })
@@ -76,6 +77,9 @@ DEFAULT_SETTINGS = {
         "background_image": "",
         "max_chars_per_line": 20,
         "audio_start_seconds": 1.5,
+        "opening_movie": "",
+        "opening_fade_seconds": 1.0,
+        "opening_fade_color": "black",
         "bgm_start_file": "",
         "bgm_end_file": "",
         "bgm_files": [],

@@ -10,7 +10,7 @@ import threading
 from dataclasses import asdict
 from pathlib import Path
 
-from .video_io import VideoIO
+from .video_io import VideoIO, opening_video_info
 
 import webview
 
@@ -523,8 +523,12 @@ class Api:
                     "start": item["start"],
                 })
             media = {}
+            opening = None
             if media_settings is not None:
                 config = exporter.ExoSettings.from_dict(media_settings)
+                if config.opening_movie:
+                    duration, _, _ = opening_video_info(config.opening_movie)
+                    opening = {"url": self._video_io.media_url(config.opening_movie), "duration": duration}
                 for path in dict.fromkeys([
                     config.bgm_start_file, *config.bgm_files,
                     config.bgm_end_file, config.closing_jingle,
@@ -534,7 +538,7 @@ class Api:
                     if Path(path).suffix.lower() == ".wma":
                         raise ValueError(f"WMAはWAVに変換して選択し直してください: {path}")
                     media[path] = self._video_io.media_url(path)
-            return {"success": True, "clips": clips, "media": media}
+            return {"success": True, "clips": clips, "media": media, "opening": opening}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
@@ -935,6 +939,14 @@ class Api:
         if result and len(result) > 0:
             return result[0]
         return None
+
+    def select_opening_movie(self):
+        result = self.window.create_file_dialog(
+            webview.FileDialog.OPEN, file_types=("MP4動画 (*.mp4)",),
+        )
+        if not result:
+            return None
+        return result if isinstance(result, str) else result[0]
 
     def select_music_files(self, multiple: bool = False):
         """BGM・ジングル用の音声を選択する（入力音声の選択状態は変えない）。"""
