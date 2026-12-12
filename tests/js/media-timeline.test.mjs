@@ -17,7 +17,9 @@ test('opening repeats the initial track and changes gain without restarting it',
         ['opening', 0, 4], ['opening', 4, 8], ['speech', 6, 8], ['one', 8, 12],
     ]);
     assert.equal(clipGain(clips[1], 4.999), 1);
-    assert.equal(clipGain(clips[1], 5), .37);
+    assert.equal(clipGain(clips[1], 5), 1);  // ramp starts at the movie's end
+    assert.ok(Math.abs(clipGain(clips[1], 5.25) - (1 + .37) / 2) < 1e-9);
+    assert.equal(clipGain(clips[1], 5.5), .37);  // reaches bgm_volume at fade end
     assert.equal(clipGain(clips[2], 6), 1);
 });
 

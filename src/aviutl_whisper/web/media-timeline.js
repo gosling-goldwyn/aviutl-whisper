@@ -10,6 +10,8 @@ export function buildMediaTimeline(segments, settings, speech, media, random = M
     const clips = speech.map(clip => ({ ...clip, start: clip.start + timing.intro,
         end: clip.start + timing.intro + clip.duration, gain: 1 }));
     const gain = s.bgm_volume / 100;
+    // BGM volume fades from 100% to bgm_volume across the opening fade.
+    const fullVolumeEnd = timing.openingEnd + timing.openingFade;
     const get = path => {
         const clip = media[path];
         if (!clip || !Number.isFinite(clip.duration) || clip.duration <= 0) throw new Error(`音声尺を取得できません: ${path}`);
@@ -22,12 +24,13 @@ export function buildMediaTimeline(segments, settings, speech, media, random = M
         // scene time, so crossing a loop boundary never resets the envelope.
         for (let cursor = start; cursor < end - 1e-9; cursor += source.duration) {
             clips.push({ ...source, start: cursor, end: Math.min(end, cursor + source.duration),
-                gain, fullVolumeUntil: timing.openingEnd, fadeStart, fadeEnd: end });
+                gain, fullVolumeUntil: timing.openingEnd, volumeFadeEnd: fullVolumeEnd,
+                fadeStart, fadeEnd: end });
         }
     };
-    const endingStart = Math.max(timing.openingEnd, timing.mainEnd - 30);
+    const endingStart = Math.max(fullVolumeEnd, timing.mainEnd - 30);
     const cutoff = s.bgm_end_file ? endingStart : timing.closingStart;
-    const fade = Math.min(cutoff - timing.openingEnd, s.bgm_end_file ? 1.5 : timing.hasClosing ? s.outro_seconds : 0);
+    const fade = Math.min(cutoff - fullVolumeEnd, s.bgm_end_file ? 1.5 : timing.hasClosing ? s.outro_seconds : 0);
     const tracks = [...new Set(s.bgm_files || [])];
     if (!tracks.length && s.bgm_start_file) tracks.push(s.bgm_start_file);
     let cursor = 0, previous = null, bag = [], first = s.bgm_start_file;
@@ -43,7 +46,7 @@ export function buildMediaTimeline(segments, settings, speech, media, random = M
         const path = first || bag.shift();
         first = ''; previous = path;
         const duration = get(path).duration;
-        const repeats = Math.max(1, Math.ceil((timing.openingEnd - cursor) / duration - 1e-9));
+        const repeats = Math.max(1, Math.ceil((fullVolumeEnd - cursor) / duration - 1e-9));
         const end = Math.min(cutoff, cursor + repeats * duration);
         const finalEnd = end >= cutoff - fade ? cutoff : end;
         add(path, cursor, finalEnd, finalEnd === cutoff ? fade : 0);
@@ -61,8 +64,14 @@ export function buildMediaTimeline(segments, settings, speech, media, random = M
 
 export function clipGain(clip, time) {
     if (time < clip.start || time >= clip.end) return 0;
-    if (time < clip.fullVolumeUntil) return 1;
+    const gain = clip.gain ?? 1;
     const fade = clip.fadeEnd > clip.fadeStart
         ? Math.max(0, Math.min(1, (clip.fadeEnd - time) / (clip.fadeEnd - clip.fadeStart))) : 1;
-    return (clip.gain ?? 1) * fade;
+    if (time < (clip.fullVolumeUntil ?? 0)) return 1;
+    if (time < (clip.volumeFadeEnd ?? 0)) {
+        // Linear ramp from full volume to the BGM gain over the opening fade.
+        const t = (time - clip.fullVolumeUntil) / (clip.volumeFadeEnd - clip.fullVolumeUntil);
+        return (1 + (gain - 1) * t) * fade;
+    }
+    return gain * fade;
 }

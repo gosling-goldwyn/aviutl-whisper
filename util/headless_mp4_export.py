@@ -135,14 +135,27 @@ def timeline_duration(segments, audio_duration, fps):
     return frames / fps, end
 
 
-def scene_timing(segments, audio_duration, s):
+def scene_timing(segments, audio_duration, s, opening_duration=None):
+    # Port of canvas-renderer.js sceneTiming(), including the opening movie:
+    # its video-track length is rounded up to whole output frames and
+    # prepended; audio_start_seconds is then measured from the movie's end.
     body, content_end = timeline_duration(segments, audio_duration, s["fps"])
-    intro = round(s["audio_start_seconds"] * s["fps"]) / s["fps"]
+    if s.get("opening_movie") and not (opening_duration and opening_duration > 0):
+        raise SystemExit("opening_movie is set but its duration could not be probed")
+    opening_frames = (max(1, math.ceil(opening_duration * s["fps"] - 1e-9))
+                      if s.get("opening_movie") else 0)
+    opening_end = opening_frames / s["fps"]
+    intro = (opening_frames + round(s["audio_start_seconds"] * s["fps"])) / s["fps"]
     main_end = intro + body
     has_closing = bool(s.get("closing_image") or s.get("closing_jingle"))
     closing_start = main_end + (round(s["outro_seconds"] * s["fps"]) / s["fps"] if has_closing else 0)
     duration = closing_start + (math.ceil(s["closing_seconds"] * s["fps"] - 1e-8) / s["fps"] if has_closing else 0)
+    opening_fade = (min(closing_start - opening_end,
+                        round(s.get("opening_fade_seconds", 1.0) * s["fps"]) / s["fps"])
+                    if opening_frames else 0)
     return {
+        "opening_frames": opening_frames, "opening_end": opening_end,
+        "opening_fade": opening_fade,
         "intro": intro, "main_end": main_end, "closing_start": closing_start,
         "has_closing": has_closing, "duration": duration,
         "frames": round(duration * s["fps"]), "content_end": content_end,
@@ -156,6 +169,18 @@ def decode_audio(path):
         ["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "2", "-ar", str(SR), "-"],
         capture_output=True, check=True).stdout
     return np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).copy()
+
+
+def probe_video_duration(path):
+    """Duration of the first video stream (the opening movie's own audio
+    track, if any, is ignored, matching opening_video_info())."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=duration", "-of", "csv=p=0", path],
+        capture_output=True, check=True, text=True).stdout.strip()
+    if not out or out == "N/A":
+        return probe_duration(path)
+    return float(out)
 
 
 def probe_duration(path):
@@ -176,7 +201,13 @@ def mix_audio(s, timing, voice_path, bgm_start, bgm_files, bgm_end, jingle_path,
 
     if bgm_start or bgm_files:
         bgm = np.zeros((n, 2), dtype=np.float32)
-        switch_i = int((timing["main_end"] - 30.0) * SR) if bgm_end else int(timing["main_end"] * SR)
+        # BGM volume ramps from 100% to bgm_volume across the opening fade.
+        opening_i = int((timing.get("opening_end", 0)
+                         + timing.get("opening_fade", 0)) * SR)
+        # The ending song (and the fade into it) must not overlap that
+        # full-volume section: on a short body it starts right after it.
+        switch_i = (max(opening_i, int((timing["main_end"] - 30.0) * SR))
+                    if bgm_end else int(timing["main_end"] * SR))
         switch_i = max(0, min(switch_i, n))
         rng = random.Random(seed)
 
@@ -187,8 +218,24 @@ def mix_audio(s, timing, voice_path, bgm_start, bgm_files, bgm_end, jingle_path,
                 cyc[0], cyc[1] = cyc[1], cyc[0]
             return cyc
 
-        # Region A: start song, then shuffled list (looping).
-        seq = ([bgm_start] if bgm_start else []) + shuffled_cycle()
+        # Region A: start song, then shuffled list (looping). During the
+        # opening movie the start song repeats as needed instead of moving
+        # on to the list, so the movie is covered by that one song.
+        decoded = {}
+
+        def decode_cached(path):
+            if path not in decoded:
+                decoded[path] = decode_audio(path)
+            return decoded[path]
+
+        seq = []
+        if bgm_start:
+            repeats = 1
+            if opening_i:
+                start_len = len(decode_cached(bgm_start))
+                repeats = max(1, math.ceil(opening_i / start_len - 1e-9))
+            seq.extend([bgm_start] * repeats)
+        seq += shuffled_cycle()
         pos = idx = 0
         while pos < switch_i:
             if idx >= len(seq):
@@ -196,7 +243,7 @@ def mix_audio(s, timing, voice_path, bgm_start, bgm_files, bgm_end, jingle_path,
                     seq.append(bgm_start)  # start song only: repeat it
                 else:
                     seq.extend(shuffled_cycle(prev_last=seq[-1]))
-            track = decode_audio(seq[idx])
+            track = decode_cached(seq[idx])
             take = min(len(track), switch_i - pos)
             bgm[pos:pos + take] += track[:take]
             pos += take
@@ -210,7 +257,7 @@ def mix_audio(s, timing, voice_path, bgm_start, bgm_files, bgm_end, jingle_path,
             bgm[switch_i - fade:switch_i] *= ramp[:, None]
             # Region B: end song until the closing section, outro fade-out.
             closing_i = int(timing["closing_start"] * SR)
-            end_track = decode_audio(bgm_end)
+            end_track = decode_cached(bgm_end)
             pos = switch_i
             while pos < closing_i:
                 take = min(len(end_track), closing_i - pos)
@@ -221,7 +268,17 @@ def mix_audio(s, timing, voice_path, bgm_start, bgm_files, bgm_end, jingle_path,
             if out_fade > 0:
                 ramp = np.linspace(1.0, 0.0, out_fade, dtype=np.float32)
                 bgm[main_end_i:closing_i] *= ramp[:, None]
-        mix += bgm * (s["bgm_volume"] / 100.0)
+        # BGM plays at 100% during the opening movie, then ramps down to
+        # bgm_volume across the opening fade, keeping its playback position.
+        gain = np.full(n, s["bgm_volume"] / 100.0, dtype=np.float32)
+        movie_i = int(timing.get("opening_end", 0) * SR)
+        if movie_i:
+            gain[:movie_i] = 1.0
+            if opening_i > movie_i:
+                gain[movie_i:opening_i] = np.linspace(
+                    1.0, s["bgm_volume"] / 100.0, opening_i - movie_i,
+                    endpoint=False, dtype=np.float32)
+        mix += bgm * gain[:, None]
 
     if jingle_path:
         closing_i = int(timing["closing_start"] * SR)
@@ -480,12 +537,16 @@ class StateRenderer:
         return ("main", active, colors)
 
     def render_states(self, timing, states_dir):
+        # Only the main/closing scene is rendered as still states; the
+        # opening movie frames come from the movie file itself at encode
+        # time. State times stay absolute (opening included).
         os.makedirs(states_dir, exist_ok=True)
         fps = self.s["fps"]
         total = timing["frames"]
+        first = timing.get("opening_frames", 0)
         runs = []
-        cur, start = None, 0
-        for f in range(total):
+        cur, start = None, first
+        for f in range(first, total):
             key = self.state_at(f / fps, timing)
             if key != cur:
                 if cur is not None:
@@ -518,6 +579,7 @@ DEFAULTS = {
     "speaker_images": [], "background_image": "",
     "bgm_start_file": "", "bgm_end_file": "", "bgm_files": [],
     "closing_jingle": "", "closing_image": "",
+    "opening_movie": "", "opening_fade_seconds": 1.0, "opening_fade_color": "black",
     "audio_start_seconds": 1.5, "bgm_volume": 20.0,
     "outro_seconds": 1.5, "closing_seconds": 15,
 }
@@ -552,6 +614,10 @@ def main():
     s = {**DEFAULTS, **project.get("exo_settings", {})}
     if s["display_speed"]:
         raise SystemExit("display_speed > 0 (typewriter subtitles) is not supported yet")
+    if s["opening_fade_seconds"] < 0 or s["opening_fade_color"] not in ("black", "white"):
+        raise SystemExit("opening fade settings are invalid (seconds >= 0, color black/white)")
+    if s["opening_movie"] and not str(s["opening_movie"]).lower().endswith(".mp4"):
+        raise SystemExit("opening_movie must be an .mp4 file")
 
     index = build_media_index(args.media_dir)
     voice = args.audio or resolve(index, project.get("source_file", ""))
@@ -561,6 +627,9 @@ def main():
         "speaker_images": [resolve(index, im.get("file", ""), required=False)
                            for im in s["speaker_images"]],
     }
+    opening = resolve(index, s["opening_movie"], required=False)
+    if s["opening_movie"] and not opening:
+        raise SystemExit(f"opening movie not found in --media-dir: {s['opening_movie']}")
     bgm_start = resolve(index, s["bgm_start_file"], required=False)
     bgm_end = resolve(index, s["bgm_end_file"], required=False)
     bgm_files = [resolve(index, p) for p in s["bgm_files"]]
@@ -577,7 +646,12 @@ def main():
     slots = {name: i for i, name in enumerate(sorted({g.get("speaker") or "Speaker 1" for g in segments}))}
 
     audio_dur = probe_duration(voice)
-    timing = scene_timing(segments, audio_dur, s)
+    opening_dur = probe_video_duration(opening) if opening else None
+    timing = scene_timing(segments, audio_dur, s, opening_dur)
+    if opening:
+        print(f"opening {opening_dur:.3f}s -> {timing['opening_frames']} frames "
+              f"({timing['opening_end']:.3f}s), fade {timing['opening_fade']:.3f}s "
+              f"from {s['opening_fade_color']}")
     print(f"audio {audio_dur:.3f}s / total {timing['duration']:.3f}s / {timing['frames']} frames "
           f"@ {s['fps']}fps, {len(segments)} segments")
 
@@ -603,14 +677,35 @@ def main():
         # NOTE: use the fps filter (not -r) to expand the concat timestamps
         # to CFR; -r on a concat input mis-counts frames. Cap the frame
         # count so the total length is exact.
+        if opening:
+            # Opening frames from the movie (video only, contain-fit on
+            # black), then the still-state scene with the black/white fade
+            # overlay applied as a fade-in from that color.
+            main_frames = timing["frames"] - timing["opening_frames"]
+            fade = (f",fade=t=in:st=0:d={timing['opening_fade']:.6f}"
+                    f":c={s['opening_fade_color']}" if timing["opening_fade"] > 0 else "")
+            filt = (
+                f"[0:v]scale={s['width']}:{s['height']}:force_original_aspect_ratio=decrease,"
+                f"pad={s['width']}:{s['height']}:(ow-iw)/2:(oh-ih)/2:black,"
+                f"fps={s['fps']},tpad=stop_mode=clone:stop_duration=2,"
+                f"trim=end_frame={timing['opening_frames']},setpts=PTS-STARTPTS[op];"
+                f"[1:v]fps={s['fps']},tpad=stop_mode=clone:stop_duration=2,"
+                f"trim=end_frame={main_frames},setpts=PTS-STARTPTS{fade}[main];"
+                f"[op][main]concat=n=2:v=1:a=0[v]")
+            cmd = ["ffmpeg", "-v", "error", "-y", "-i", opening,
+                   "-f", "concat", "-safe", "0", "-i", list_path,
+                   "-i", mixed, "-filter_complex", filt,
+                   "-map", "[v]", "-map", "2:a:0", "-vsync", "cfr",
+                   "-frames:v", str(timing["frames"])]
+        else:
+            cmd = ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
+                   "-i", mixed, "-map", "0:v:0", "-map", "1:a:0",
+                   "-vf", f"fps={s['fps']}", "-vsync", "cfr", "-frames:v", str(timing["frames"])]
         subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
-             "-i", mixed, "-map", "0:v:0", "-map", "1:a:0",
-             "-vf", f"fps={s['fps']}", "-vsync", "cfr", "-frames:v", str(timing["frames"]),
-             "-c:v", "libx264", "-preset", "veryfast", "-b:v", args.bitrate,
-             "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "192k", "-ar", str(SR),
-             "-movflags", "+faststart", args.out], check=True)
+            cmd + ["-c:v", "libx264", "-preset", "veryfast", "-b:v", args.bitrate,
+                   "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-b:a", "192k", "-ar", str(SR),
+                   "-movflags", "+faststart", args.out], check=True)
         print(f"wrote {args.out}")
     finally:
         if not args.keep_work and not args.no_encode:
