@@ -153,9 +153,14 @@ def test_opening_movie_shifts_scene_and_splits_bgm_at_current_position(tmp_path,
     assert fade["layer"] > subtitle["layer"]
     assert subtitle["start"] == next(o for o in objects if o["file"] == source)["start"] == 106
     first, second, *_ = [o for o in objects if o["file"] == start]
-    assert (first["start"], first["end"], effect(first, "標準再生")["音量"]) == (1, 75, "100.0")
+    # Volume crossfades across the 0.5s fade (frames 76-90): the 100% object
+    # fades out while the 37% object fades in on the next layer.
+    assert (first["start"], first["end"], effect(first, "標準再生")["音量"]) == (1, 90, "100.0")
     assert effect(first, "音声ファイル")["ループ再生"] == "1"
+    assert effect(first, "音量フェード")["アウト"] == "0.5000"
     assert (second["start"], second["end"], effect(second, "標準再生")["音量"]) == (76, 120, "37.0")
+    assert second["layer"] == first["layer"] + 1
+    assert effect(second, "音量フェード")["イン"] == "0.5000"
     assert effect(second, "音声ファイル")["再生位置"] == "0.50"
 
 

@@ -420,7 +420,7 @@ def _emit_opening(lines, idx, settings, layer, frames, scale, scene_frames):
 
 
 def _emit_audio_object(lines, idx, file, start, end, layer, volume,
-                       fade_out=0.0, loop=False, position=0.0):
+                       fade_out=0.0, loop=False, position=0.0, fade_in=0.0):
     lines.extend([
         f"[{idx}]", f"start={start}", f"end={end}", f"layer={layer}",
         "overlay=1", "audio=1",
@@ -429,9 +429,9 @@ def _emit_audio_object(lines, idx, file, start, end, layer, volume,
         f"file={file}",
     ])
     effect = 1
-    if fade_out > 0:
+    if fade_in > 0 or fade_out > 0:
         lines.extend([
-            f"[{idx}.1]", "_name=音量フェード", "イン=0.00",
+            f"[{idx}.1]", "_name=音量フェード", f"イン={fade_in:.4f}",
             f"アウト={fade_out:.4f}",
         ])
         effect += 1
@@ -463,10 +463,17 @@ def _bgm_playlist(settings):
 def _emit_bgm(lines, idx, settings, main_frames, scene_frames, layer, opening_frames):
     from .audio import get_audio_duration
 
-    # 終了曲とその直前のフェードはオープニングに重ねない。
-    ending_start = max(opening_frames, main_frames - round(30 * settings.fps))
+    # BGMはムービー中100%で、終了後のフェードに合わせて指定音量まで徐々に
+    # 下げる。終了曲とその直前のフェードはその区間に重ねない。
+    opening_fade_frames = (
+        min(math.floor(settings.opening_fade_seconds * settings.fps + 0.5),
+            scene_frames - opening_frames)
+        if opening_frames else 0
+    )
+    full_volume_frames = opening_frames + opening_fade_frames
+    ending_start = max(full_volume_frames, main_frames - round(30 * settings.fps))
     cutoff = ending_start if settings.bgm_end_file else scene_frames
-    fade_frames = min(cutoff - opening_frames, round(
+    fade_frames = min(cutoff - full_volume_frames, round(
         (1.5 if settings.bgm_end_file else
          (settings.outro_seconds if scene_frames > main_frames else 0)) * settings.fps
     ))
@@ -477,23 +484,39 @@ def _emit_bgm(lines, idx, settings, main_frames, scene_frames, layer, opening_fr
         track_duration = get_audio_duration(path)
         track_frames = _frame_count(track_duration, settings.fps)
         # 短い開始曲はムービー中に他の曲へ切り替えず、必要な回数だけ繰り返す。
-        repeats = max(1, math.ceil((opening_frames - cursor) / (track_duration * settings.fps) - 1e-9))
+        repeats = max(1, math.ceil((full_volume_frames - cursor) / (track_duration * settings.fps) - 1e-9))
         end = min(cutoff, cursor + _frame_count(repeats * track_duration, settings.fps))
         # フェード中は現在の曲を保ち、曲境界で音量が戻らないようにする。
         if end >= cutoff - fade_frames:
             end = cutoff
         fade = fade_frames / settings.fps if end == cutoff else 0
         position = 0.0
-        if cursor < opening_frames:
+        if cursor < full_volume_frames:
+            # フェード区間は、100%側のフェードアウトと指定音量側の
+            # フェードインを別レイヤーで重ねて音量を滑らかに下げる。
+            fade_seconds = opening_fade_frames / settings.fps
             idx = _emit_audio_object(
-                lines, idx, path, cursor + 1, opening_frames, layer, 100,
-                loop=opening_frames - cursor > track_frames,
+                lines, idx, path, cursor + 1, full_volume_frames, layer, 100,
+                fade_out=fade_seconds,
+                loop=full_volume_frames - cursor > track_frames,
             )
             # ループの端数はフレームに丸めず、実際の曲の秒数で求める。
             position = (opening_frames - cursor) / settings.fps % track_duration
             if track_duration - position < 1e-9:
                 position = 0.0
-            cursor = opening_frames
+            if opening_fade_frames and end > opening_frames:
+                idx = _emit_audio_object(
+                    lines, idx, path, opening_frames + 1, end, layer + 1,
+                    settings.bgm_volume, fade_in=fade_seconds, fade_out=fade,
+                    loop=end - opening_frames > _frame_count(track_duration - position, settings.fps),
+                    position=position,
+                )
+                cursor = end
+            else:
+                position = (full_volume_frames - cursor) / settings.fps % track_duration
+                if track_duration - position < 1e-9:
+                    position = 0.0
+                cursor = full_volume_frames
         if cursor < end:
             idx = _emit_audio_object(
                 lines, idx, path, cursor + 1, end, layer, settings.bgm_volume,
