@@ -10,11 +10,35 @@ import re
 import secrets
 import tempfile
 import threading
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX_CHUNK_BYTES = 256 * 1024
+
+
+def opening_video_info(path: str) -> tuple[float, int, int]:
+    """プレビュー・MP4・EXOで映像トラックの尺を共有する（音声は無視）。"""
+    source = Path(path).resolve(strict=True)
+    stat = source.stat()
+    return _video_info(str(source), stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=32)
+def _video_info(path: str, mtime_ns: int, size: int) -> tuple[float, int, int]:
+    import av
+
+    try:
+        with av.open(path, format="mp4") as container:
+            track = container.streams.best("video")
+            if track and track.duration and track.time_base and track.width and track.height:
+                duration = float(track.duration * track.time_base)
+                if duration > 0:
+                    return duration, track.width, track.height
+    except av.FFmpegError as exc:
+        raise ValueError(f"オープニングムービーを読み込めません: {path}") from exc
+    raise ValueError(f"オープニングの映像または再生時間を取得できません: {path}")
 
 
 class VideoIO:

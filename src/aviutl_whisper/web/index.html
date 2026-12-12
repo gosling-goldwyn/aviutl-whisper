@@ -159,11 +159,35 @@
                     </div>
                 </div>
                 <div class="exo-media-field">
-                    <label>開始曲</label>
+                    <label>開始曲（オープニングBGM）</label>
                     <div class="bg-image-row">
                         <button class="btn btn-tachie-select" data-media-select="bgm_start_file">曲選択</button>
                         <span class="tachie-file-name" data-media-name="bgm_start_file">未選択</span>
                         <button class="btn-tachie-clear" data-media-clear="bgm_start_file" aria-label="開始曲をクリア">✕</button>
+                    </div>
+                </div>
+                <div class="exo-media-field">
+                    <label>オープニングムービー（任意・MP4）</label>
+                    <div class="bg-image-row">
+                        <button class="btn btn-tachie-select" data-media-select="opening_movie">動画選択</button>
+                        <span class="tachie-file-name" data-media-name="opening_movie">未選択</span>
+                        <button class="btn-tachie-clear" data-media-clear="opening_movie" aria-label="オープニングムービーをクリア">✕</button>
+                    </div>
+                </div>
+                <div id="opening-options" class="exo-media-field hidden">
+                    <p class="tachie-description">動画の音声は使いません。BGMは動画中のみ100%で流れ、終了時に指定音量に戻ります。</p>
+                    <div class="settings-grid">
+                        <div class="setting-item">
+                            <label for="exo-opening-fade-seconds">フェードアウト (秒)</label>
+                            <input type="number" id="exo-opening-fade-seconds" value="1" min="0" step="0.1">
+                        </div>
+                        <div class="setting-item">
+                            <label for="exo-opening-fade-color">フェード元</label>
+                            <select id="exo-opening-fade-color">
+                                <option value="black">黒</option>
+                                <option value="white">白</option>
+                            </select>
+                        </div>
                     </div>
                 </div>
                 <div class="exo-media-field">

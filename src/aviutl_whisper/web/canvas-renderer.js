@@ -1,3 +1,5 @@
+import { OpeningVideo } from './media-input.js';
+
 // Coordinates and font sizes always use the output's native resolution.
 export const DEFAULT_SETTINGS = Object.freeze({
     width: 1920, height: 1080, fps: 30, font: 'MS UI Gothic', font_size: 34,
@@ -5,6 +7,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     bold: false, italic: false, soft_edge: true, pos_x: 0, pos_y: 0,
     max_chars_per_line: 20, speaker_images: [], background_image: '',
     audio_start_seconds: 1.5, bgm_volume: 20, outro_seconds: 1.5,
+    opening_movie: '', opening_fade_seconds: 1, opening_fade_color: 'black',
     closing_seconds: 15, closing_image: '', closing_jingle: '',
     speaker_colors: ['ffffff', '00ffff', '00ff00', 'ff00ff', 'ffff00', 'ff8000', '8080ff', '80ff80'],
     speaker_edge_colors: ['000000'],
@@ -14,8 +17,11 @@ export function normalizeSettings(settings = {}) {
     const s = { ...DEFAULT_SETTINGS, ...settings };
     for (const key of ['width', 'height', 'fps', 'font_size', 'spacing_x', 'spacing_y',
         'display_speed', 'align', 'pos_x', 'pos_y', 'max_chars_per_line',
-        'audio_start_seconds', 'bgm_volume', 'outro_seconds', 'closing_seconds']) {
+        'audio_start_seconds', 'bgm_volume', 'opening_fade_seconds', 'outro_seconds', 'closing_seconds']) {
         if (!Number.isFinite(s[key])) throw new Error(`${key} が不正です`);
+    }
+    if (s.opening_fade_seconds < 0 || !['black', 'white'].includes(s.opening_fade_color)) {
+        throw new Error('オープニングのフェード設定が不正です');
     }
     if (!Number.isInteger(s.width) || !Number.isInteger(s.height) || s.width < 2 || s.height < 2
         || s.width > 8192 || s.height > 8192 || s.fps <= 0 || s.fps > 240
@@ -63,15 +69,22 @@ export function timelineDuration(segments, audioDuration = 0, fps = 30) {
     return { frames, duration: frames / fps, contentDuration: end };
 }
 
-export function sceneTiming(segments, audioEnd, settings) {
+export function sceneTiming(segments, audioEnd, settings, openingDuration) {
     const s = normalizeSettings(settings);
     const body = timelineDuration(segments, audioEnd, s.fps);
-    const intro = Math.round(s.audio_start_seconds * s.fps) / s.fps;
+    if (s.opening_movie && (!Number.isFinite(openingDuration) || openingDuration <= 0)) {
+        throw new Error('オープニングムービーの長さを取得できません');
+    }
+    const openingFrames = s.opening_movie ? Math.max(1, Math.ceil(openingDuration * s.fps - 1e-9)) : 0;
+    const openingEnd = openingFrames / s.fps;
+    const intro = (openingFrames + Math.round(s.audio_start_seconds * s.fps)) / s.fps;
     const mainEnd = intro + body.duration;
     const hasClosing = Boolean(s.closing_image || s.closing_jingle);
     const closingStart = mainEnd + (hasClosing ? Math.round(s.outro_seconds * s.fps) / s.fps : 0);
     const duration = closingStart + (hasClosing ? Math.ceil(s.closing_seconds * s.fps - 1e-8) / s.fps : 0);
-    return { intro, mainEnd, closingStart, hasClosing, duration,
+    const openingFade = openingFrames
+        ? Math.min(closingStart - openingEnd, Math.round(s.opening_fade_seconds * s.fps) / s.fps) : 0;
+    return { openingEnd, openingFade, intro, mainEnd, closingStart, hasClosing, duration,
         frames: Math.round(duration * s.fps), contentDuration: body.contentDuration };
 }
 
@@ -96,12 +109,14 @@ async function loadImage(url, path) {
 }
 
 export class CanvasRenderer {
-    constructor({ canvas, segments, settings, assets = {}, imageLoader = loadImage, timing }) {
+    constructor({ canvas, segments, settings, assets = {}, imageLoader = loadImage, timing, opening }) {
         this.canvas = canvas;
         this.settings = normalizeSettings(settings);
         this.segments = segments.map(segment => ({ ...segment }));
         timelineDuration(this.segments, 0, this.settings.fps);
-        this.timing = timing || sceneTiming(this.segments, 0, this.settings);
+        this.timing = timing || sceneTiming(this.segments, 0, this.settings, opening?.duration);
+        this.opening = opening && new OpeningVideo(opening.url, this.settings, this.timing.openingEnd);
+        this.frameRequest = 0;
         // Match export_exo: mapped speaker names are sorted into setting slots.
         // Numeric suffixes can be sparse, and manually edited names are valid.
         this.speakerSlots = new Map([...new Set(this.segments.map(segment => segment.speaker || 'Speaker 1'))]
@@ -136,6 +151,7 @@ export class CanvasRenderer {
         if (widths.every(diff => diff < 0.01)) throw new Error(`フォントが見つかりません: ${s.font}`);
         const paths = [...new Set([s.background_image, s.closing_image, ...s.speaker_images.map(image => image.file)].filter(Boolean))];
         try {
+            await this.opening?.initialize();
             for (const path of paths) {
                 if (!this.assets[path]) throw new Error(`画像が見つかりません: ${path}`);
                 this.images.set(path, await this.imageLoader(this.assets[path], path));
@@ -147,6 +163,15 @@ export class CanvasRenderer {
     renderFrame(time) {
         if (!this.ready || !Number.isFinite(time)) throw new Error('レンダラーが未初期化、または時刻が不正です');
         const s = this.settings, ctx = this.ctx;
+        const request = ++this.frameRequest;
+        if (time < this.timing.openingEnd) {
+            return this.opening.frameAt(time).then(frame => {
+                if (!this.ready || request !== this.frameRequest) return;
+                ctx.drawImage(frame, 0, 0);
+                return { segments: [], activeSpeakers: new Set() };
+            });
+        }
+        this.opening?.stop();
         const sceneTime = time;
         time -= this.timing.intro;
         if (time < this.time) { this.active.clear(); this.cursor = 0; }
@@ -184,6 +209,13 @@ export class CanvasRenderer {
         });
         ctx.filter = 'none';
         for (const segment of visible) this.drawSubtitle(segment, time);
+        const elapsed = sceneTime - this.timing.openingEnd;
+        if (elapsed < this.timing.openingFade) {
+            ctx.fillStyle = s.opening_fade_color;
+            ctx.globalAlpha = 1 - elapsed / this.timing.openingFade;
+            ctx.fillRect(0, 0, s.width, s.height);
+            ctx.globalAlpha = 1;
+        }
         return { segments: visible, activeSpeakers: speakers };
     }
 
@@ -223,6 +255,7 @@ export class CanvasRenderer {
     }
 
     dispose() {
+        this.opening?.dispose();
         for (const image of this.images.values()) image.close?.();
         this.images.clear();
         this.ready = false;

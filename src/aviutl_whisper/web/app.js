@@ -11,6 +11,7 @@ let lastSpeakers = [];
 let currentMapping = {};
 let backgroundImage = "";
 let exoMediaFiles = {
+    opening_movie: "",
     bgm_start_file: "", bgm_end_file: "", bgm_files: [],
     closing_jingle: "", closing_image: "",
 };
@@ -728,6 +729,8 @@ function collectExoSettings() {
         ...exoMediaFiles,
         bgm_files: [...exoMediaFiles.bgm_files],
         audio_start_seconds: readMediaNumber("exo-audio-start", 1.5),
+        opening_fade_seconds: readMediaNumber("exo-opening-fade-seconds", 1),
+        opening_fade_color: $("#exo-opening-fade-color").value,
         bgm_volume: readMediaNumber("exo-bgm-volume", 20),
         outro_seconds: readMediaNumber("exo-outro-seconds", 1.5),
         closing_seconds: readMediaNumber("exo-closing-seconds", 15),
@@ -744,6 +747,7 @@ function applyExoMediaToUI(exo = {}) {
     $("#video-height").value = exo.height ?? 1080;
     $("#video-fps").value = exo.fps ?? 30;
     exoMediaFiles = {
+        opening_movie: exo.opening_movie || "",
         bgm_start_file: exo.bgm_start_file || "",
         bgm_end_file: exo.bgm_end_file || "",
         bgm_files: Array.isArray(exo.bgm_files) ? [...exo.bgm_files] : [],
@@ -751,6 +755,8 @@ function applyExoMediaToUI(exo = {}) {
         closing_image: exo.closing_image || "",
     };
     $("#exo-audio-start").value = exo.audio_start_seconds ?? 1.5;
+    $("#exo-opening-fade-seconds").value = exo.opening_fade_seconds ?? 1;
+    $("#exo-opening-fade-color").value = exo.opening_fade_color ?? "black";
     $("#exo-bgm-volume").value = exo.bgm_volume ?? 20;
     $("#exo-outro-seconds").value = exo.outro_seconds ?? 1.5;
     $("#exo-closing-seconds").value = exo.closing_seconds ?? 15;
@@ -758,6 +764,7 @@ function applyExoMediaToUI(exo = {}) {
 }
 
 function renderExoMediaFiles() {
+    $("#opening-options").classList.toggle("hidden", !exoMediaFiles.opening_movie);
     document.querySelectorAll("[data-media-name]").forEach(label => {
         const path = exoMediaFiles[label.dataset.mediaName];
         label.textContent = path ? path.split(/[\\/]/).pop() : "未選択";
@@ -791,12 +798,14 @@ function renderExoMediaFiles() {
 
 async function selectExoMedia(field) {
     try {
-        const path = field === "closing_image"
-            ? await pywebview.api.select_image_file()
-            : (await pywebview.api.select_music_files(false))?.[0];
+        let path;
+        if (field === "opening_movie") path = await pywebview.api.select_opening_movie();
+        else if (field === "closing_image") path = await pywebview.api.select_image_file();
+        else path = (await pywebview.api.select_music_files(false))?.[0];
         if (!path) return;
         pushUndo();
         exoMediaFiles[field] = path;
+        if (field === "opening_movie") previewTime = 0;
         renderExoMediaFiles();
         markDirty();
         scheduleAutoSave();
@@ -1560,6 +1569,7 @@ function setupAutoSave() {
         "exo-display-speed", "exo-align", "exo-pos-x", "exo-pos-y",
         "exo-max-chars",
         "exo-audio-start", "exo-bgm-volume", "exo-outro-seconds", "exo-closing-seconds",
+        "exo-opening-fade-seconds", "exo-opening-fade-color",
     ];
     for (const id of exoInputs) {
         $(`#${id}`).addEventListener("change", () => { markDirty(); scheduleAutoSave(); schedulePreviewRedraw(); });
@@ -1600,6 +1610,7 @@ let previewPlayer = null;
 let previewPlaybackRequest = 0;
 
 const PROJECT_MEDIA_KEYS = ["bgm_start_file", "bgm_end_file", "bgm_files", "bgm_volume",
+    "opening_movie", "opening_fade_seconds", "opening_fade_color",
     "outro_seconds", "closing_jingle", "closing_image", "closing_seconds"];
 
 function collectProjectMediaSettings() {
@@ -1628,7 +1639,7 @@ async function initExoPreview() {
 
         // プレースホルダーを消してプレビュー表示
         hide($("#preview-placeholder"));
-        await renderPreviewImage();
+        await renderPreviewImage(exoMediaFiles.opening_movie && previewIndex === 0 ? 0 : undefined);
         updatePreviewNav();
         populateSegmentEditor();
         renderSegmentTable();
@@ -1651,11 +1662,12 @@ async function renderPreviewImage(time) {
             const audioSource = source === 'auto' ? (options?.source_available ? 'source' : 'silence') : source;
             const audio = await pywebview.api.get_video_audio(audioSource, tts, settings);
             if (!audio?.success) throw new Error(audio?.error || "音声を準備できません");
-            const plan = await VideoTools.prepareMediaTimeline(previewSegments, settings, audio.clips, audio.media);
+            const plan = await VideoTools.prepareMediaTimeline(previewSegments, settings, audio.clips, audio.media,
+                undefined, audio.opening);
             const renderer = new VideoTools.CanvasRenderer({
                 canvas: document.createElement("canvas"),
                 segments: previewSegments, settings, assets: await canvasAssets(settings),
-                timing: plan.timing,
+                timing: plan.timing, opening: plan.opening,
             });
             await renderer.initialize();
             if (request !== previewRequestId) { renderer.dispose(); return; }
@@ -1666,23 +1678,28 @@ async function renderPreviewImage(time) {
             previewAudioSource = audioSource;
         }
         if (request !== previewRequestId) return;
-        paintVideoPreview(time ?? (previewSegments[previewIndex]?.start ?? 0) + previewPlan.timing.intro);
+        await paintVideoPreview(time ?? (previewSegments[previewIndex]?.start ?? 0) + previewPlan.timing.intro);
+        if (request !== previewRequestId) return;
         $("#preview-error").textContent = "";
     } catch (e) {
         if (request !== previewRequestId) return;
         canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
         $("#preview-error").textContent = String(e.message || e);
+        canvasPreview?.dispose();
+        canvasPreview = null;
         canvasPreviewKey = "";
         previewPlan = null;
         console.error("プレビューレンダリングエラー:", e);
     }
 }
 
-function paintVideoPreview(time) {
+async function paintVideoPreview(time) {
     if (!canvasPreview?.ready || !previewPlan) return;
     const canvas = $("#preview-image"), settings = canvasPreview.settings;
     time = Math.max(0, Math.min(time, previewPlan.timing.duration));
-    canvasPreview.renderFrame(time);
+    const request = previewRequestId;
+    await canvasPreview.renderFrame(time);
+    if (request !== previewRequestId) return;
     if (canvas.width !== settings.width) canvas.width = settings.width;
     if (canvas.height !== settings.height) canvas.height = settings.height;
     canvas.getContext("2d").drawImage(canvasPreview.canvas, 0, 0);
@@ -1878,7 +1895,7 @@ async function startVideoExport() {
         controller.signal.throwIfAborted();
         const result = await VideoTools.exportVideo({
             bridge: pywebview.api, token: reservation.token, segments, settings, assets,
-            clips: audio.clips, media: audio.media,
+            clips: audio.clips, media: audio.media, opening: audio.opening,
             plan,
             signal: controller.signal,
             onProgress: (value, message) => {

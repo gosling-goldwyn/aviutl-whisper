@@ -128,6 +128,37 @@ def test_other_songs_are_shuffled_and_fill_main_without_gaps(tmp_path, monkeypat
     assert all(obj["file"] in others for obj in music[1:])
 
 
+def test_opening_movie_shifts_scene_and_splits_bgm_at_current_position(tmp_path, monkeypatch):
+    monkeypatch.setattr(exporter, "opening_video_info", lambda path: (2.5, 1280, 720))
+    movie = str(tmp_path / "opening.mp4")
+    start = wav(tmp_path, "start.wav", 2)
+    source = wav(tmp_path, "input.wav", 3)
+    config = ExoSettings(
+        opening_movie=movie, opening_fade_seconds=.5, opening_fade_color="white",
+        bgm_start_file=start, bgm_volume=37, audio_start_seconds=1,
+        background_image="bg.png", speaker_images=[SpeakerImageSettings(file="a.png")],
+    )
+    header, objects = parse_exo(exporter.export_exo(
+        [TranscriptionSegment(0, 1, "字幕")], config, audio_file=source,
+    ))
+    assert int(header["length"]) == 195
+    intro, = [o for o in objects if o["file"] == movie]
+    assert (intro["kind"], intro["start"], intro["end"]) == ("動画ファイル", 1, 75)
+    assert effect(intro, "標準描画")["拡大率"] == "150.00"
+    fade = next(o for o in objects if o["kind"] == "図形")
+    assert (fade["start"], fade["end"], effect(fade, "図形")["color"]) == (76, 90, "ffffff")
+    assert effect(fade, "標準描画")["透明度"].endswith(",1")
+    assert min(o["start"] for o in objects if o["kind"] == "画像ファイル") == 76
+    subtitle = next(o for o in objects if o["kind"] == "テキスト")
+    assert fade["layer"] > subtitle["layer"]
+    assert subtitle["start"] == next(o for o in objects if o["file"] == source)["start"] == 106
+    first, second, *_ = [o for o in objects if o["file"] == start]
+    assert (first["start"], first["end"], effect(first, "標準再生")["音量"]) == (1, 75, "100.0")
+    assert effect(first, "音声ファイル")["ループ再生"] == "1"
+    assert (second["start"], second["end"], effect(second, "標準再生")["音量"]) == (76, 120, "37.0")
+    assert effect(second, "音声ファイル")["再生位置"] == "0.50"
+
+
 def test_short_main_starts_ending_song_at_first_frame(tmp_path):
     ending = wav(tmp_path, "ending.wav", 2)
     _, objects = parse_exo(exporter.export_exo(
@@ -183,6 +214,8 @@ def test_subframe_and_fractional_fps_keep_valid_objects():
     ("bgm_volume", -1), ("bgm_volume", 101), ("bgm_volume", float("nan")),
     ("outro_seconds", -0.1), ("closing_seconds", 0), ("closing_seconds", float("nan")),
     ("bgm_files", "not-a-list"),
+    ("opening_movie", "intro.avi"), ("opening_fade_seconds", -1),
+    ("opening_fade_seconds", float("nan")), ("opening_fade_color", "red"),
 ])
 def test_invalid_media_settings_are_rejected(field, value):
     with pytest.raises(ValueError):
@@ -192,6 +225,7 @@ def test_invalid_media_settings_are_rejected(field, value):
 def test_project_media_roundtrip_and_application_settings_do_not_carry_media(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIUTL_WHISPER_SETTINGS_PATH", str(tmp_path / "settings.json"))
     media = dict(
+        opening_movie="start.mp4", opening_fade_seconds=0.7, opening_fade_color="white",
         audio_start_seconds=0, bgm_start_file="start.wav", bgm_end_file="end.wav",
         bgm_files=["one.mp3", "two.wav"], bgm_volume=0, outro_seconds=2.5,
         closing_jingle="jingle.wav", closing_image="end.png", closing_seconds=12,
